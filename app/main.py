@@ -74,6 +74,8 @@ def trial(problem_id: str, body: TrialIn):
 # ---------------- 判定 ----------------
 
 def _judgment_view(j, with_preview=True):
+    # 版号已在启动时按实际入库顺序纠正（旧库重号重排、判定 id 不变），
+    # 历史、详情、发单一律用库内纠正后的 version。
     out = {
         "id": j["id"],
         "problem_id": j["problem_id"],
@@ -90,19 +92,19 @@ def _judgment_view(j, with_preview=True):
     return out
 
 
-@app.post("/judgments", status_code=201, summary="建立判定 v1（录入各步错误码）")
+@app.post("/judgments", status_code=201, summary="建立判定 v1（录入各步错误码；首次只收一份）")
 def create_judgment(body: JudgmentCreate):
     p = db.get_problem(body.problem_id)
     if not p:
         raise HTTPException(404, "题目不存在")
-    if db.latest_version(body.problem_id, body.examinee) > 0:
-        raise HTTPException(409, "该考生此题已有判定，请用 /judgments/{id}/revise 改判")
     err = compute.validate_entries(p["payload"], body.entries, body.refs_override)
     if err:
         raise HTTPException(422, err)
-    jid = db.insert_judgment(
-        body.problem_id, body.examinee, 1, body.entries, body.refs_override, body.note
+    jid = db.create_initial_judgment(
+        body.problem_id, body.examinee, body.entries, body.refs_override, body.note
     )
+    if jid is None:
+        raise HTTPException(409, "该考生此题已有判定，请用 /judgments/{id}/revise 改判")
     return _judgment_view(db.get_judgment(jid))
 
 
@@ -128,11 +130,10 @@ def revise_judgment(judgment_id: str, body: ReviseIn):
     err = compute.validate_entries(p["payload"], body.entries, old["refs_override"])
     if err:
         raise HTTPException(422, err)
-    new_version = db.latest_version(old["problem_id"], old["examinee"]) + 1
-    jid = db.insert_judgment(
+    # 版号在写事务内按当前最大号 +1，并发改判各得一个新号、按入库顺序接续。
+    jid, _version = db.append_judgment(
         old["problem_id"],
         old["examinee"],
-        new_version,
         body.entries,
         old["refs_override"],
         body.note,
@@ -164,7 +165,8 @@ def publish_judgment(judgment_id: str):
         "rules": p["payload"].get("rules", {}),
         **result,
     }
-    report_no = db.insert_report(j, result, detail)
+    # 发新单用纠正后的版号（= 判定库内按实际入库顺序的 version）。
+    report_no = db.insert_report(j, j["version"], result, detail)
     return get_report(report_no)
 
 
@@ -175,17 +177,42 @@ def get_report(report_no: str):
     r = db.get_report(report_no)
     if not r:
         raise HTTPException(404, "成绩单不存在")
-    p = db.get_problem(r["problem_id"])
+    # 旧单原样：发出时的版号、分数、扣分依据都在快照里，不回写；
+    # 另列该判定纠正后的版号，方便按当前历史对号。
+    corrected = db.corrected_report_versions([r])[0]
     return {
         "report_no": r["report_no"],
         "problem_id": r["problem_id"],
-        "problem_name": p["name"] if p else None,
         "examinee": r["examinee"],
         "judgment_id": r["judgment_id"],
+        # 发出时的版号（旧库旧单为当时原值）。
         "judgment_version": r["judgment_version"],
-        "published_at": r["created_at"],
+        # 对应判定纠正后的版号（新单两者相等）。
+        "judgment_version_corrected": corrected,
+        # 快照字段（当时的分数与逐步扣分依据等）原样展开。
         **r["detail"],
     }
+
+
+@app.get("/reports", summary="列出成绩单（可按题目/考生过滤）")
+def list_reports(problem_id: str = None, examinee: str = None):
+    rows = db.list_reports(problem_id, examinee)
+    corrected = db.corrected_report_versions(rows)
+    return [
+        {
+            "report_no": r["report_no"],
+            "problem_id": r["problem_id"],
+            "examinee": r["examinee"],
+            # 发出时的版号（旧库原值）。
+            "judgment_version": r["judgment_version"],
+            # 对应判定纠正后的版号。
+            "judgment_version_corrected": c,
+            "total_max": r["total_max"],
+            "total_score": r["total_score"],
+            "published_at": r["created_at"],
+        }
+        for r, c in zip(rows, corrected)
+    ]
 
 
 @app.get("/reports", summary="列出成绩单（可按题目/考生过滤）")
