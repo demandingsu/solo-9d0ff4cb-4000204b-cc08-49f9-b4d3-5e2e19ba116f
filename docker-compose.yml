@@ -1,0 +1,12 @@
+services:
+  api:
+    build: .
+    image: deduction-review:latest
+    container_name: deduction-review
+    ports:
+      - "8000:8000"
+    environment:
+      DB_PATH: /data/review.db
+    volumes:
+      - ./data:/data
+    restart: unless-stopped
